@@ -1,5 +1,5 @@
 """
-VSTARORC — OCR Đổi tên ảnh & Xuất Excel
+VSTARORC — OCR Đổi tên ảnh & Xuất Excel (Bản tối ưu cho ảnh chụp thực tế)
 """
 import os
 import re
@@ -13,7 +13,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import pytesseract
-from PIL import Image, ImageTk
+from PIL import Image, ImageTk, ImageOps
+import cv2
+import numpy as np
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment
 import pyperclip
@@ -41,6 +43,33 @@ if os.path.isdir(_tessdata):
 
 SUPPORTED_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif")
 
+# ============ BỘ XỬ LÝ ẢNH TRƯỚC KHI OCR ============
+def preprocess_image_for_ocr(img_path):
+    """Làm nét ảnh chụp nhựa/kim loại có chữ in trắng"""
+    # Đọc ảnh bằng OpenCV
+    img = cv2.imread(img_path)
+    if img is None:
+        return img_path
+    
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    
+    # 1. Tăng độ tương phản cục bộ (CLAHE)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    enhanced = clahe.apply(gray)
+    
+    # 2. Làm mờ nhẹ để giảm nhiễu hạt (sần nhựa)
+    blurred = cv2.GaussianBlur(enhanced, (3, 3), 0)
+    
+    # 3. Nhị phân hóa (Otsu) để chữ trắng thành nền đen
+    _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    
+    # 4. Phóng to ảnh 2 lần để OCR đọc rõ nét hơn
+    scaled = cv2.resize(thresh, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+    
+    # Lưu ra file tạm để đưa cho Tesseract
+    tmp_path = os.path.join(tempfile.gettempdir(), f"vstarorc_pre_{os.path.basename(img_path)}.png")
+    cv2.imwrite(tmp_path, scaled)
+    return tmp_path
 
 # ============ ENGINE OCR ============
 class OCREngines:
@@ -49,12 +78,16 @@ class OCREngines:
     _gemini_configured = False
 
     @classmethod
-    def tesseract(cls, img_path, lang="vie+eng"):
-        img = Image.open(img_path)
-        return pytesseract.image_to_string(img, lang=lang).strip()
+    def tesseract(cls, img_path, lang="eng"): # Đổi mặc định sang eng cho mã code
+        processed_path = preprocess_image_for_ocr(img_path)
+        img = Image.open(processed_path)
+        
+        # Cấu hình Tesseract tối ưu cho văn bản dạng single block
+        custom_config = r'--oem 3 --psm 6'
+        return pytesseract.image_to_string(img, lang=lang, config=custom_config).strip()
 
     @classmethod
-    def easyocr(cls, img_path, lang="vie+eng"):
+    def easyocr(cls, img_path, lang="en"):
         try:
             import easyocr
         except ImportError:
@@ -66,7 +99,7 @@ class OCREngines:
         return "\n".join(result).strip()
 
     @classmethod
-    def paddleocr(cls, img_path, lang="vie+eng"):
+    def paddleocr(cls, img_path, lang="en"):
         try:
             from paddleocr import PaddleOCR
         except ImportError:
@@ -98,7 +131,7 @@ class OCREngines:
             cls._gemini_configured = True
         model = genai.GenerativeModel("gemini-1.5-flash")
         img = Image.open(img_path)
-        prompt = "Trích xuất toàn bộ văn bản trong ảnh. Chỉ trả về văn bản thuần."
+        prompt = "Trích xuất chính xác các ký tự chữ và số trong ảnh. Không giải thích."
         response = model.generate_content([prompt, img])
         return (response.text or "").strip()
 
@@ -109,7 +142,6 @@ ENGINE_MAP = {
     "paddleocr": OCREngines.paddleocr,
     "gemini": OCREngines.gemini,
 }
-
 
 # ============ CHỤP MÀN HÌNH ============
 class ScreenshotSelector:
@@ -167,8 +199,42 @@ class ScreenshotSelector:
         self.on_done(None)
 
 
-# ============ TIỆN ÍCH ============
-def clean_filename(text, max_len=80):
+# ============ LOGIC ĐẶT TÊN THEO YÊU CẦU ============
+def generate_custom_name(text):
+    """Đọc text và áp dụng quy tắc đặt tên: SK.XXXX hoặc SM.XXXXXXXXX"""
+    if not text:
+        return "unknown"
+    
+    # Xóa mọi ký tự lạ, chỉ giữ lại chữ, số, dấu gạch ngang và khoảng trắng
+    clean_text = re.sub(r'[^A-Z0-9\-\s]', '', text.upper())
+    clean_text = re.sub(r'\s+', ' ', clean_text).strip()
+    
+    # Quy tắc 1: Ảnh 1 (Có chứa RL9)
+    if "RL9" in clean_text:
+        # Lấy 4 số cuối cùng của toàn bộ chuỗi
+        numbers = re.findall(r'\d+', clean_text)
+        if numbers:
+            last_digits = numbers[-1]
+            # Cắt lấy 4 số cuối
+            suffix = last_digits[-4:] if len(last_digits) >= 4 else last_digits.zfill(4)
+            return f"SK.{suffix}"
+        return "SK.Unknown"
+
+    # Quy tắc 2: Ảnh 2 (Có chứa dấu gạch ngang -)
+    if "-" in clean_text:
+        # Tách lấy phần sau dấu gạch ngang cuối cùng
+        parts = clean_text.split("-")
+        after_dash = parts[-1].strip()
+        # Lấy tất cả các số ở phần sau dấu gạch ngang
+        digits = re.sub(r'[^0-9]', '', after_dash)
+        if digits:
+            return f"SM.{digits}"
+        return "SM.Unknown"
+
+    # Nếu không khớp quy tắc nào, trả về text đã làm sạch
+    return clean_text.replace(" ", "_")[:50]
+
+def clean_filename_fallback(text, max_len=80):
     if not text: return "unknown"
     text = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -212,7 +278,7 @@ class OCRApp:
         self._build_ui()
 
     def _build_ui(self):
-        tk.Label(self.root, text="📷 VSTARORC — OCR Đổi tên ảnh & Xuất Excel",
+        tk.Label(self.root, text="📷 VSTARORC — OCR Đổi tên ảnh",
                  font=("Segoe UI", 14, "bold"), bg="#f5f5f5", fg="#2c3e50").pack(pady=5)
 
         # Chụp màn hình
@@ -222,13 +288,12 @@ class OCRApp:
         row = tk.Frame(f_snip, bg="#f5f5f5")
         row.pack(fill="x", padx=5, pady=5)
         tk.Button(row, text="✂️ Chụp vùng", command=self.capture_screen, bg="#e67e22", fg="white", font=("Segoe UI", 9, "bold"), width=12, height=1, relief="flat").pack(side="left", padx=3)
-        tk.Button(row, text="🤖 Chụp + AI", command=self.capture_with_ai, bg="#2980b9", fg="white", font=("Segoe UI", 9, "bold"), width=12, height=1, relief="flat").pack(side="left", padx=3)
         tk.Button(row, text="📋 Copy lại", command=self.copy_last, bg="#34495e", fg="white", font=("Segoe UI", 9, "bold"), width=10, height=1, relief="flat").pack(side="left", padx=3)
         tk.Button(row, text="➕ Thêm vào DS", command=self.add_snip_to_list, bg="#8e44ad", fg="white", font=("Segoe UI", 9, "bold"), width=12, height=1, relief="flat").pack(side="left", padx=3)
         
         self.snip_text = tk.Text(f_snip, height=3, font=("Consolas", 9), wrap="word", bg="#fffef7", relief="solid", bd=1)
         self.snip_text.pack(fill="x", padx=5, pady=(0, 5))
-        self.snip_text.insert("1.0", "(Nội dung OCR vùng chụp sẽ hiện ở đây — có thể sửa trước khi copy)")
+        self.snip_text.insert("1.0", "(Nội dung OCR vùng chụp sẽ hiện ở đây)")
         self.snip_text.config(fg="#888")
 
         # Thêm ảnh / thư mục
@@ -237,11 +302,11 @@ class OCRApp:
         for txt, cmd, color in [
             ("📁 Thêm ảnh", self.select_files, "#3498db"),
             ("📂 Thêm thư mục", self.select_folder_recursive, "#9b59b6"),
-            ("📊 Xuất DS hiện tại (Excel)", self.export_list_only, "#d35400"), # NÚT MỚI
+            ("📊 Xuất DS (Excel)", self.export_list_only, "#d35400"),
             ("🗑️ Xóa DS", self.clear_list, "#e74c3c"),
         ]:
             tk.Button(f_add, text=txt, command=cmd, bg=color, fg="white",
-                      font=("Segoe UI", 9, "bold"), width=18, height=1,
+                      font=("Segoe UI", 9, "bold"), width=16, height=1,
                       relief="flat").pack(side="left", padx=3)
 
         # Cấu hình
@@ -249,30 +314,30 @@ class OCRApp:
                               bg="#f5f5f5", font=("Segoe UI", 9, "bold"))
         f_cfg.pack(fill="x", padx=10, pady=5)
         r1 = tk.Frame(f_cfg, bg="#f5f5f5"); r1.pack(fill="x", padx=5, pady=3)
-        tk.Label(r1, text="Engine OCR:", bg="#f5f5f5", font=("Segoe UI", 9), width=10, anchor="w").pack(side="left")
+        tk.Label(r1, text="Engine:", bg="#f5f5f5", font=("Segoe UI", 9), width=8, anchor="w").pack(side="left")
         self.engine_var = tk.StringVar(value="tesseract")
         ttk.Combobox(r1, textvariable=self.engine_var, width=12, state="readonly",
                      values=["tesseract", "easyocr", "paddleocr", "gemini"]).pack(side="left", padx=3)
         tk.Label(r1, text="Ngôn ngữ:", bg="#f5f5f5", font=("Segoe UI", 9)).pack(side="left", padx=(10, 3))
-        self.lang_var = tk.StringVar(value="vie+eng")
+        self.lang_var = tk.StringVar(value="eng") # Tối ưu cho mã code
         ttk.Combobox(r1, textvariable=self.lang_var, width=10, state="readonly",
-                     values=["vie+eng", "vie", "eng", "jpn", "chi_sim"]).pack(side="left")
+                     values=["eng", "vie+eng", "vie"]).pack(side="left")
 
         r2 = tk.Frame(f_cfg, bg="#f5f5f5"); r2.pack(fill="x", padx=5, pady=3)
-        tk.Label(r2, text="Lưu tại:", bg="#f5f5f5", font=("Segoe UI", 9), width=10, anchor="w").pack(side="left")
+        tk.Label(r2, text="Lưu tại:", bg="#f5f5f5", font=("Segoe UI", 9), width=8, anchor="w").pack(side="left")
         self.outdir_var = tk.StringVar()
-        tk.Entry(r2, textvariable=self.outdir_var, width=40).pack(side="left", padx=3)
+        tk.Entry(r2, textvariable=self.outdir_var, width=45).pack(side="left", padx=3)
         tk.Button(r2, text="Chọn...", command=self.select_outdir, bg="#16a085", fg="white", relief="flat").pack(side="left")
 
         r3 = tk.Frame(f_cfg, bg="#f5f5f5"); r3.pack(fill="x", padx=5, pady=3)
         self.mode_var = tk.StringVar(value="copy")
-        tk.Label(r3, text="Chế độ:", bg="#f5f5f5", font=("Segoe UI", 9), width=10, anchor="w").pack(side="left")
+        tk.Label(r3, text="Chế độ:", bg="#f5f5f5", font=("Segoe UI", 9), width=8, anchor="w").pack(side="left")
         tk.Radiobutton(r3, text="Copy", variable=self.mode_var, value="copy", bg="#f5f5f5").pack(side="left", padx=3)
         tk.Radiobutton(r3, text="Move", variable=self.mode_var, value="move", bg="#f5f5f5").pack(side="left", padx=3)
         tk.Radiobutton(r3, text="Đổi tên tại chỗ", variable=self.mode_var, value="rename_only", bg="#f5f5f5").pack(side="left", padx=3)
 
         # Danh sách
-        f_list = tk.LabelFrame(self.root, text=" Danh sách ảnh cần xử lý ",
+        f_list = tk.LabelFrame(self.root, text=" Danh sách ảnh ",
                                bg="#f5f5f5", font=("Segoe UI", 9, "bold"))
         f_list.pack(fill="both", expand=True, padx=10, pady=3)
         cols = ("STT", "File gốc", "Nội dung OCR", "Tên mới")
@@ -306,48 +371,22 @@ class OCRApp:
         self.btn_export = tk.Button(btn_row, text="📊 Xuất Excel (Kết quả)", command=self.export_excel, bg="#f39c12", fg="white", font=("Segoe UI", 10, "bold"), width=18, height=1, relief="flat", state="disabled")
         self.btn_export.pack(side="left", padx=3)
 
-    # ============ HÀM XUẤT EXCEL DANH SÁCH ============
     def export_list_only(self):
         if not self.image_paths:
-            messagebox.showwarning("Cảnh báo", "Danh sách trống! Vui lòng thêm ảnh hoặc thư mục trước.")
+            messagebox.showwarning("Cảnh báo", "Danh sách trống!")
             return
-        
-        save_path = filedialog.asksaveasfilename(
-            defaultextension=".xlsx", 
-            filetypes=[("Excel", "*.xlsx")],
-            initialfile=f"DanhSachAnh_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-        )
+        save_path = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")], initialfile=f"DanhSachAnh_{datetime.now().strftime('%Y%m%d')}.xlsx")
         if not save_path: return
-        
         try:
-            wb = openpyxl.Workbook()
-            ws = wb.active
-            ws.title = "Danh sach anh"
+            wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Danh sach"
             ws.append(["STT", "Tên file", "Đường dẫn"])
-            
-            fill = PatternFill("solid", fgColor="3498DB")
-            for c in range(1, 4):
-                cell = ws.cell(row=1, column=c)
-                cell.font = Font(bold=True, color="FFFFFF")
-                cell.fill = fill
-                cell.alignment = Alignment(horizontal="center")
-                
             for i, path in enumerate(self.image_paths, 1):
                 ws.append([i, os.path.basename(path), path])
-                
-            ws.column_dimensions['A'].width = 10
-            ws.column_dimensions['B'].width = 40
-            ws.column_dimensions['C'].width = 80
-            ws.freeze_panes = "A2"
-            
             wb.save(save_path)
-            messagebox.showinfo("Thành công", f"Đã xuất danh sách {len(self.image_paths)} ảnh ra Excel!")
-        except PermissionError:
-            messagebox.showerror("Lỗi", "File đang được mở bởi chương trình khác. Vui lòng đóng Excel và thử lại.")
+            messagebox.showinfo("OK", "Đã xuất danh sách!")
         except Exception as e:
-            messagebox.showerror("Lỗi", f"Không thể lưu file:\n{e}")
+            messagebox.showerror("Lỗi", str(e))
 
-    # === Các hàm xử lý khác ===
     def select_files(self):
         files = filedialog.askopenfilenames(title="Chọn ảnh", filetypes=[("Image files", " ".join(f"*{e}" for e in SUPPORTED_EXT))])
         added = 0
@@ -356,29 +395,26 @@ class OCRApp:
                 self.image_paths.append(f); added += 1
         if added:
             self.refresh_tree()
-            self.status.config(text=f"Đã thêm {added} ảnh. Tổng: {len(self.image_paths)}")
+            self.status.config(text=f"Đã thêm {added} ảnh.")
 
     def select_folder_recursive(self):
-        folder = filedialog.askdirectory(title="Chọn thư mục (quét cả thư mục con)")
-        if folder: self._add_folder(folder, recursive=True)
-
-    def _add_folder(self, folder, recursive):
-        found = scan_folder(folder, recursive=recursive)
-        added = 0
-        for f in found:
-            if f not in self.image_paths:
-                self.image_paths.append(f); added += 1
-        self.refresh_tree()
-        self.status.config(text=f"Tìm thấy {len(found)} ảnh, thêm mới {added}. Tổng DS: {len(self.image_paths)}")
+        folder = filedialog.askdirectory(title="Chọn thư mục")
+        if folder:
+            found = scan_folder(folder, recursive=True)
+            added = 0
+            for f in found:
+                if f not in self.image_paths:
+                    self.image_paths.append(f); added += 1
+            self.refresh_tree()
+            self.status.config(text=f"Tìm thấy {len(found)} ảnh, thêm mới {added}.")
 
     def clear_list(self):
         self.image_paths.clear(); self.results.clear()
         self.refresh_tree()
         self.btn_export.config(state="disabled")
-        self.status.config(text="Đã xóa danh sách.")
 
     def select_outdir(self):
-        d = filedialog.askdirectory(title="Chọn thư mục lưu ảnh đổi tên")
+        d = filedialog.askdirectory(title="Chọn thư mục lưu")
         if d: self.outdir_var.set(d)
 
     def refresh_tree(self):
@@ -390,63 +426,42 @@ class OCRApp:
         self.root.withdraw()
         self.root.after(200, lambda: ScreenshotSelector(self.root, self._on_snip_done))
 
-    def capture_with_ai(self):
-        if not os.getenv("GEMINI_API_KEY"):
-            messagebox.showwarning("Thiếu API Key", "Cần đặt biến môi trường GEMINI_API_KEY.")
-            return
-        prev = self.engine_var.get(); self.engine_var.set("gemini")
-        self.root.withdraw()
-        self.root.after(200, lambda: ScreenshotSelector(self.root, lambda img: self._on_snip_done(img, restore_engine=prev)))
-
-    def _on_snip_done(self, cropped_img, restore_engine=None):
+    def _on_snip_done(self, cropped_img):
         self.root.deiconify()
-        if cropped_img is None:
-            if restore_engine: self.engine_var.set(restore_engine)
-            return
-        tmp = os.path.join(tempfile.gettempdir(), f"snip_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+        if cropped_img is None: return
+        tmp = os.path.join(tempfile.gettempdir(), f"snip_{datetime.now().strftime('%Y%m%d%H%M%S')}.png")
         cropped_img.save(tmp); self.last_snip_path = tmp
-        self.status.config(text="Đang OCR vùng chụp...")
-        threading.Thread(target=self._ocr_snip_worker, args=(tmp, restore_engine), daemon=True).start()
+        self.status.config(text="Đang OCR...")
+        threading.Thread(target=self._ocr_snip_worker, args=(tmp,), daemon=True).start()
 
-    def _ocr_snip_worker(self, img_path, restore_engine):
-        engine = self.engine_var.get(); err = None
+    def _ocr_snip_worker(self, img_path):
+        engine = self.engine_var.get()
         try:
             text = ENGINE_MAP[engine](img_path, self.lang_var.get())
         except Exception as e:
-            text = ""; err = str(e); traceback.print_exc()
+            text = f"[LỖI] {e}"
 
         def ui():
-            if restore_engine: self.engine_var.set(restore_engine)
             self.snip_text.config(fg="black")
             self.snip_text.delete("1.0", "end")
-            self.snip_text.insert("1.0", text or (f"[LỖI] {err}" if err else "(Không đọc được)"))
-            if text:
-                try:
-                    pyperclip.copy(text)
-                    self.status.config(text=f"✅ OCR thành công, đã copy!")
-                except Exception as e:
-                    self.status.config(text=f"Lỗi copy: {e}")
+            self.snip_text.insert("1.0", text)
+            if not text.startswith("[LỖI"):
+                pyperclip.copy(text)
+                self.status.config(text="✅ OCR thành công, đã copy!")
             else:
-                self.status.config(text=f"⚠️ Không đọc được nội dung.")
+                self.status.config(text="⚠️ Lỗi OCR.")
         self.root.after(0, ui)
 
     def copy_last(self):
         text = self.snip_text.get("1.0", "end").strip()
-        if not text or text.startswith("("):
-            messagebox.showwarning("Cảnh báo", "Không có nội dung để copy!"); return
-        pyperclip.copy(text)
-        self.status.config(text="✅ Đã copy vào clipboard!")
+        if text: pyperclip.copy(text)
 
     def add_snip_to_list(self):
-        if not self.last_snip_path or not os.path.exists(self.last_snip_path):
-            messagebox.showwarning("Cảnh báo", "Chưa có ảnh chụp nào."); return
-        if self.last_snip_path not in self.image_paths:
+        if self.last_snip_path and self.last_snip_path not in self.image_paths:
             self.image_paths.append(self.last_snip_path); self.refresh_tree()
-            self.status.config(text="Đã thêm ảnh chụp vào danh sách.")
 
     def start_processing(self):
-        if not self.image_paths:
-            messagebox.showwarning("Cảnh báo", "Chưa có ảnh nào!"); return
+        if not self.image_paths: return
         outdir = self.outdir_var.get().strip()
         if self.mode_var.get() != "rename_only" and not outdir:
             outdir = os.path.join(os.path.dirname(self.image_paths[0]), "output_renamed")
@@ -470,17 +485,21 @@ class OCRApp:
         lang = self.lang_var.get()
         mode = self.mode_var.get()
         total = len(self.image_paths)
-        error_count = 0
+        
         for idx, path in enumerate(self.image_paths):
             if self._stop_flag: break
             fname = os.path.basename(path)
             self.root.after(0, lambda i=idx, f=fname: self.status.config(text=f"Đang xử lý ({i+1}/{total}): {f}"))
+            
             try:
-                text = ENGINE_MAP[engine](path, lang)
+                raw_text = ENGINE_MAP[engine](path, lang)
             except Exception as e:
-                text = ""; error_count += 1
-            new_name = clean_filename(text)
-            ext = os.path.splitext(path)[1].lower() or ".png"
+                raw_text = ""
+                
+            # SỬ DỤNG LOGIC ĐẶT TÊN MỚI
+            new_name = generate_custom_name(raw_text)
+            ext = os.path.splitext(path)[1].lower() or ".jpg"
+            
             try:
                 if mode == "rename_only":
                     dest = unique_path(os.path.dirname(path), new_name, ext)
@@ -489,59 +508,41 @@ class OCRApp:
                     dest = unique_path(outdir, new_name, ext)
                     if mode == "move": shutil.move(path, dest)
                     else: shutil.copy2(path, dest)
-            except Exception as e:
+            except Exception:
                 dest = path
+                
             self.results.append({
                 "old_name": fname, "old_path": path,
                 "new_name": os.path.basename(dest), "new_path": dest,
-                "text": text, "engine": engine,
+                "text": raw_text, "engine": engine,
                 "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             })
             self.root.after(0, lambda i=idx, r=self.results[-1]: self._update_row(i, r))
             self.root.after(0, lambda v=idx+1: self.progress.configure(value=v))
-        self.root.after(0, lambda: self._done(engine, error_count))
+            
+        self.root.after(0, self._done)
 
     def _update_row(self, idx, result):
         children = self.tree.get_children()
         if idx < len(children):
-            self.tree.item(children[idx], values=(idx + 1, result["old_name"], (result["text"][:180] or "(trống)").replace("\n", " "), result["new_name"]))
+            self.tree.item(children[idx], values=(idx + 1, result["old_name"], (result["text"][:180] or "").replace("\n", " "), result["new_name"]))
 
-    def _done(self, engine, error_count):
-        stopped = self._stop_flag
+    def _done(self):
         self.btn_run.config(state="normal")
         self.btn_stop.config(state="disabled")
         if self.results: self.btn_export.config(state="normal")
-        msg = f"{'⏹ Dừng' if stopped else '✅ Hoàn tất'}: {len(self.results)}/{len(self.image_paths)} ảnh"
-        if error_count: msg += f" | {error_count} lỗi"
-        self.status.config(text=msg)
-        if self.results: messagebox.showinfo("Kết quả", msg)
+        self.status.config(text=f"✅ Hoàn tất: {len(self.results)} ảnh")
 
     def export_excel(self):
-        if not self.results:
-            messagebox.showwarning("Cảnh báo", "Chưa có dữ liệu OCR!"); return
-        save_path = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Excel", "*.xlsx")], initialfile=f"KetQuaOCR_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx")
+        if not self.results: return
+        save_path = filedialog.asksaveasfilename(defaultextension=".xlsx", initialfile=f"KetQua_{datetime.now().strftime('%Y%m%d')}.xlsx")
         if not save_path: return
-        wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Ket qua OCR"
-        headers = ["STT", "Tên file gốc", "Tên file mới", "Nội dung OCR", "Engine", "Đường dẫn mới", "Thời gian"]
-        ws.append(headers)
-        fill = PatternFill("solid", fgColor="27ae60")
-        for c in range(1, len(headers) + 1):
-            cell = ws.cell(row=1, column=c)
-            cell.font = Font(bold=True, color="FFFFFF", size=11)
-            cell.fill = fill
-            cell.alignment = Alignment(horizontal="center", vertical="center")
+        wb = openpyxl.Workbook(); ws = wb.active
+        ws.append(["STT", "Tên gốc", "Tên mới", "Nội dung OCR", "Đường dẫn", "Thời gian"])
         for i, r in enumerate(self.results, 1):
-            ws.append([i, r["old_name"], r["new_name"], r["text"], r["engine"], r["new_path"], r["time"]])
-        widths = [6, 30, 30, 60, 12, 50, 20]
-        for c, w in enumerate(widths, 1): ws.column_dimensions[openpyxl.utils.get_column_letter(c)].width = w
-        for row in ws.iter_rows(min_row=2, min_col=4, max_col=4):
-            for cell in row: cell.alignment = Alignment(wrap_text=True, vertical="top")
-        ws.freeze_panes = "A2"
-        try:
-            wb.save(save_path)
-            messagebox.showinfo("Thành công", f"Đã xuất kết quả OCR ra Excel!")
-        except Exception as e:
-            messagebox.showerror("Lỗi", f"Không lưu được:\n{e}")
+            ws.append([i, r["old_name"], r["new_name"], r["text"], r["new_path"], r["time"]])
+        wb.save(save_path)
+        messagebox.showinfo("OK", "Đã xuất Excel!")
 
 if __name__ == "__main__":
     root = tk.Tk()
