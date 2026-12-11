@@ -1,0 +1,44 @@
+name: Build VSTARORC
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-windows-lite:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install Tesseract OCR
+        run: |
+          choco install -y tesseract
+          "C:\Program Files\Tesseract-OCR" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        shell: pwsh
+
+      - name: Install Python dependencies
+        run: |
+          pip install -r requirements-lite.txt
+          pip install pyinstaller
+
+      - name: Build with PyInstaller
+        run: |
+          set BUILD_EDITION=lite
+          pyinstaller --clean --noconfirm packaging\vstarorc.spec
+        shell: cmd
+
+      - name: Package output
+        run: |
+          powershell Compress-Archive -Path dist\VSTARORC\* -DestinationPath VSTARORC-Lite-Windows.zip
+        shell: cmd
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VSTARORC-Windows-Lite
+          path: VSTARORC-Lite-Windows.zip
