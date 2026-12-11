@@ -15,12 +15,6 @@ jobs:
         with:
           python-version: '3.10'
 
-      - name: Install Tesseract OCR
-        run: |
-          choco install -y tesseract
-          "C:\Program Files\Tesseract-OCR" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-        shell: pwsh
-
       - name: Install Python dependencies
         run: |
           pip install -r requirements-lite.txt
