@@ -1,5 +1,5 @@
 """
-VSTARORC — OCR Trích xuất Mã AI (Bản hoàn thiện cuối cùng)
+VSTARORC — OCR Trích xuất mã AI (Gemini 2.5 / ChatGPT)
 """
 import os
 import re
@@ -16,6 +16,7 @@ from PIL import Image
 import openpyxl
 from openpyxl.styles import Font, PatternFill
 
+# Khai báo thư viện AI
 try:
     import google.generativeai as genai
     GEMINI_AVAILABLE = True
@@ -55,13 +56,16 @@ class OCREngines:
         if not GEMINI_AVAILABLE: raise RuntimeError("Chưa cài google-generativeai.")
         try:
             genai.configure(api_key=api_key)
-            model = genai.GenerativeModel("gemini-1.5-flash")
+            # CẬP NHẬT MODEL MỚI TẠI ĐÂY ĐỂ SỬA LỖI 404
+            model = genai.GenerativeModel("gemini-2.5-flash-lite")
+            
             prompt = "Đọc chính xác các ký tự chữ và số trong ảnh. Chỉ trả về kết quả, không giải thích."
             res = model.generate_content([prompt, Image.open(img_path)])
             return (res.text or "").strip(), None
         except Exception as e:
             err = str(e)
-            if "429" in err or "quota" in err.lower(): return "", "LỖI: Hết hạn mức miễn phí (Đợi 1 phút)"
+            if "404" in err: return "", "LỖI: Model AI không tồn tại (Hãy cập nhật phần mềm)"
+            elif "429" in err or "quota" in err.lower(): return "", "LỖI: Hết hạn mức miễn phí (Đợi 1 phút)"
             elif "API key not valid" in err: return "", "LỖI: API Key không hợp lệ"
             else: return "", f"LỖI: {err[:50]}"
 
