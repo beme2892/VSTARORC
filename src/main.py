@@ -1,5 +1,5 @@
 """
-VSTARORC — OCR Trích xuất mã theo cấu hình (Hỗ trợ Gemini AI)
+VSTARORC — OCR Trích xuất mã (Đã tối ưu trích xuất số)
 """
 import os
 import re
@@ -8,9 +8,10 @@ import json
 import shutil
 import tempfile
 import threading
+import webbrowser
 from datetime import datetime
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk, simpledialog
+from tkinter import filedialog, messagebox, ttk
 
 import pytesseract
 from PIL import Image
@@ -30,7 +31,6 @@ def resource_path(relative):
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, relative)
 
-# File lưu API Key cạnh file .exe
 CONFIG_FILE = os.path.join(os.path.dirname(sys.executable), "vstarorc_config.json")
 
 def get_saved_api_key():
@@ -48,7 +48,6 @@ def save_api_key(key):
         return True
     except: return False
 
-# Tesseract Config
 _tess_candidates = [
     resource_path(os.path.join("tesseract_portable", "tesseract.exe")),
     r"C:\Program Files\Tesseract-OCR\tesseract.exe",
@@ -68,8 +67,7 @@ class OCREngines:
 
     @classmethod
     def paddle_ai(cls, img_path):
-        if not PADDLE_AVAILABLE:
-            raise RuntimeError("Chưa cài PaddleOCR.")
+        if not PADDLE_AVAILABLE: raise RuntimeError("Chưa cài PaddleOCR.")
         if cls._paddle_reader is None:
             cls._paddle_reader = PaddleOCR(lang='en', use_angle_cls=True, show_log=False)
         result = cls._paddle_reader.ocr(img_path, cls=True)
@@ -95,30 +93,29 @@ class OCREngines:
         res = model.generate_content([prompt, Image.open(img_path)])
         return (res.text or "").strip()
 
-# ============ LOGIC TRÍCH XUẤT ============
+# ============ LOGIC TRÍCH XUẤT ĐÃ TỐI ƯU ============
 def extract_code(text, prefix):
+    """Trích xuất chính xác các con số nằm ngay sau tiền tố."""
     if not text: return "", "Không đọc được chữ"
-    if not prefix: return "", "Chưa cấu hình"
+    if not prefix: return "", "Chưa cấu hình tiền tố"
     
-    # Xóa mọi ký tự thừa trong text OCR
-    clean_text = text.upper().replace(" ", "").replace("-", "")
+    # Chuyển tiền tố người dùng nhập thành Regex (bỏ qua khoảng trắng, không phân biệt hoa thường)
+    # Ví dụ: "RL9" -> r"R\s*L\s*9"
+    search_pattern = r"\s*".join([re.escape(char) for char in prefix])
     
-    # Tiền tố người dùng nhập (cũng xóa dấu - và khoảng trắng)
-    search_prefix = prefix.upper().replace(" ", "").replace("-", "")
+    # Tìm tiền tố trong text gốc (không phân biệt hoa thường)
+    # Bỏ qua các ký tự đặc biệt, chỉ tìm tiền tố và phần số ngay sau nó
+    # Regex: Tìm tiền tố + (khoảng trắng hoặc dấu gạch ngang) + (các con số)
+    pattern = search_pattern + r"[\s\-]*(\d+)"
     
-    # Tìm tiền tố trong chuỗi
-    idx = clean_text.find(search_prefix)
-    if idx != -1:
-        # Lấy phần đằng sau tiền tố
-        after_prefix = clean_text[idx + len(search_prefix):]
-        # Trích xuất các chữ số
-        match = re.match(r'^(\d+)', after_prefix)
-        if match:
-            return match.group(1), "Thành công"
-        else:
-            return "", f"Có mã {prefix} nhưng không có số"
-            
-    return "", f"Không tìm thấy mã {prefix}"
+    match = re.search(pattern, text, re.IGNORECASE)
+    
+    if match:
+        # Lấy nhóm số đầu tiên (nhóm 1)
+        digits = match.group(1)
+        return digits, "Thành công"
+    else:
+        return "", f"Không tìm thấy mã {prefix} kèm số"
 
 def unique_path(folder, name, ext):
     path = os.path.join(folder, f"{name}{ext}")
@@ -146,26 +143,25 @@ def scan_folder(folder, recursive=True):
 class OCRApp:
     def __init__(self, root):
         self.root = root
-        root.title("VSTARORC — OCR Trích xuất Mã")
-        root.geometry("900x720")
-        root.configure(bg="#f5f5f5")
+        self.root.title("VSTARORC — OCR Trích xuất Mã")
+        self.root.geometry("900x740")
+        self.root.configure(bg="#f5f5f5")
+        
         self.image_paths = []
         self.results = []
         self._stop_flag = False
         self._build_ui()
 
     def _build_ui(self):
-        # Header
         header = tk.Frame(self.root, bg="#f5f5f5")
         header.pack(fill="x", pady=5, padx=10)
         tk.Label(header, text="📷 VSTARORC", font=("Segoe UI", 14, "bold"), bg="#f5f5f5", fg="#2c3e50").pack(side="left")
         
         has_key = bool(get_saved_api_key())
-        btn_color = "#8e44ad" if not has_key else "#27ae60"
-        btn_text = "⚙️ Cài đặt API Key (AI)" if not has_key else "⚙️ Đã kết nối AI (Sửa Key)"
+        btn_text = "✅ Đã kết nối AI (Đổi Key)" if has_key else "⚙️ Cài API Key & Hướng dẫn"
+        btn_color = "#27ae60" if has_key else "#8e44ad"
         tk.Button(header, text=btn_text, command=self.setup_api_key, bg=btn_color, fg="white", font=("Segoe UI", 9, "bold"), relief="flat").pack(side="right")
 
-        # Thêm file
         f_add = tk.Frame(self.root, bg="#f5f5f5")
         f_add.pack(pady=3)
         for txt, cmd, color in [
@@ -177,8 +173,7 @@ class OCRApp:
                       font=("Segoe UI", 9, "bold"), width=18, height=1,
                       relief="flat").pack(side="left", padx=3)
 
-        # Cấu hình mã
-        f_code = tk.LabelFrame(self.root, text=" Cấu hình Tiền tố Mã ", bg="#f5f5f5", font=("Segoe UI", 9, "bold"), fg="#c0392b")
+        f_code = tk.LabelFrame(self.root, text=" Cấu hình Tiền tố Mã (Chỉ đọc số đằng sau) ", bg="#f5f5f5", font=("Segoe UI", 9, "bold"), fg="#c0392b")
         f_code.pack(fill="x", padx=10, pady=5)
         r_c1 = tk.Frame(f_code, bg="#f5f5f5"); r_c1.pack(fill="x", padx=5, pady=3)
         tk.Label(r_c1, text="Mã VIN:", bg="#f5f5f5", font=("Segoe UI", 9), width=12, anchor="w").pack(side="left")
@@ -190,15 +185,12 @@ class OCRApp:
         self.engine_prefix_var = tk.StringVar(value="HFT60V800WC2")
         tk.Entry(r_c2, textvariable=self.engine_prefix_var, width=20, font=("Consolas", 10)).pack(side="left", padx=3)
 
-        # Cấu hình chung
         f_cfg = tk.LabelFrame(self.root, text=" Cấu hình Chung ", bg="#f5f5f5", font=("Segoe UI", 9, "bold"))
         f_cfg.pack(fill="x", padx=10, pady=5)
         r1 = tk.Frame(f_cfg, bg="#f5f5f5"); r1.pack(fill="x", padx=5, pady=3)
         tk.Label(r1, text="Engine:", bg="#f5f5f5", font=("Segoe UI", 9), width=8, anchor="w").pack(side="left")
         
-        # Tự động chọn Gemini nếu có API Key
-        default_engine = "gemini" if has_key else ("paddle_ai" if PADDLE_AVAILABLE else "tesseract")
-        self.engine_var = tk.StringVar(value=default_engine)
+        self.engine_var = tk.StringVar(value="gemini" if has_key else "paddle_ai")
         ttk.Combobox(r1, textvariable=self.engine_var, width=15, state="readonly",
                      values=["gemini", "paddle_ai", "tesseract"]).pack(side="left", padx=3)
 
@@ -212,7 +204,6 @@ class OCRApp:
         tk.Entry(r2, textvariable=self.outdir_var, width=45).pack(side="left", padx=3)
         tk.Button(r2, text="Chọn...", command=self.select_outdir, bg="#16a085", fg="white", relief="flat").pack(side="left")
 
-        # Danh sách
         f_list = tk.LabelFrame(self.root, text=" Kết quả ", bg="#f5f5f5", font=("Segoe UI", 9, "bold"))
         f_list.pack(fill="both", expand=True, padx=10, pady=3)
         cols = ("STT", "File gốc", "Nội dung OCR", "Tên mới / Cảnh báo")
@@ -230,7 +221,6 @@ class OCRApp:
         self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
         self.tree.pack(fill="both", expand=True)
 
-        # Thanh chạy
         f_act = tk.Frame(self.root, bg="#f5f5f5")
         f_act.pack(fill="x", padx=10, pady=5)
         self.progress = ttk.Progressbar(f_act, mode="determinate")
@@ -247,12 +237,67 @@ class OCRApp:
         self.btn_export.pack(side="left", padx=3)
 
     def setup_api_key(self):
+        win = tk.Toplevel(self.root)
+        win.title("Hướng dẫn lấy API Key AI Miễn Phí")
+        win.geometry("600x600")
+        win.configure(bg="white")
+        
+        tk.Label(win, text="CÁC BƯỚC LẤY API KEY MIỄN PHÍ", font=("Segoe UI", 14, "bold"), bg="white", fg="#c0392b").pack(pady=10)
+        
+        steps = (
+            "1. Bấm nút 'Mở trang Google AI Studio' bên dưới.\n"
+            "2. Đăng nhập bằng tài khoản Gmail của bạn.\n"
+            "3. Bấm nút 'Create API key' màu xanh.\n"
+            "4. Copy đoạn mã dài (dạng AIzaSy...).\n"
+            "5. Quay lại đây, dán vào ô bên dưới và bấm Lưu."
+        )
+        tk.Label(win, text=steps, justify="left", bg="white", font=("Segoe UI", 11)).pack(pady=10, padx=20)
+
+        tk.Button(win, text="🌐 Mở trang Google AI Studio", 
+                  command=lambda: webbrowser.open("https://aistudio.google.com/app/apikey"),
+                  bg="#DB4437", fg="white", font=("Segoe UI", 11, "bold"), relief="flat", width=25, height=2).pack(pady=10)
+
+        tk.Label(win, text="Ảnh minh họa:", bg="white", font=("Segoe UI", 10, "italic")).pack()
+        try:
+            import urllib.request
+            gif_url = "https://media.giphy.com/media/v1.Y2lkPTc5MGI3NjExcW40dWp1N3Z0ZTV1Z3R5cTZ6ZmF5Znd6NHYyMm4xNnd2MXp5dWZ2dyZlcD12MV9pbnRlcm5hbF9naWZfYnlfaWQmY3Q9Zw/3o7TKSjRrfIPjeiVyM/giphy.gif"
+            urllib.request.urlretrieve(gif_url, "temp_guide.gif")
+            frames = []
+            i = 0
+            while True:
+                try:
+                    frames.append(tk.PhotoImage(file="temp_guide.gif", format=f"gif -index {i}"))
+                    i += 1
+                except tk.TclError: break
+            if frames:
+                lbl = tk.Label(win, bg="white")
+                lbl.pack(pady=5)
+                def animate(idx=0):
+                    lbl.config(image=frames[idx])
+                    win.after(100, animate, (idx + 1) % len(frames))
+                animate()
+        except Exception:
+            pass
+
+        f_input = tk.Frame(win, bg="white")
+        f_input.pack(pady=10)
+        tk.Label(f_input, text="Dán API Key của bạn:", bg="white", font=("Segoe UI", 10, "bold")).pack(side="left")
+        self.key_entry = tk.Entry(f_input, width=35, font=("Consolas", 10))
+        self.key_entry.pack(side="left", padx=5)
+        
         current = get_saved_api_key()
-        new_key = simpledialog.askstring("API Key Gemini", "Dán API Key của bạn (Lấy miễn phí tại aistudio.google.com):", initialvalue=current, parent=self.root)
-        if new_key is not None:
-            if save_api_key(new_key.strip()):
-                messagebox.showinfo("OK", "Đã lưu Key. Phần mềm sẽ tự dùng Gemini để đọc!")
+        if current: self.key_entry.insert(0, current)
+
+        def do_save():
+            key = self.key_entry.get().strip()
+            if save_api_key(key):
+                messagebox.showinfo("Thành công", "Đã lưu API Key! Phần mềm sẽ tự động dùng AI.", parent=win)
                 self.engine_var.set("gemini")
+                win.destroy()
+            else:
+                messagebox.showerror("Lỗi", "Không thể lưu file cấu hình.", parent=win)
+
+        tk.Button(win, text="💾 Lưu API Key", command=do_save, bg="#27ae60", fg="white", font=("Segoe UI", 11, "bold"), width=15, relief="flat").pack(pady=5)
 
     def select_files(self):
         files = filedialog.askopenfilenames(title="Chọn ảnh", filetypes=[("Image files", " ".join(f"*{e}" for e in SUPPORTED_EXT))])
@@ -387,7 +432,6 @@ class OCRApp:
         headers = ["STT", "Tên file gốc", "CẢNH BÁO", "Tên file mới", "Nội dung OCR", "Thời gian"]
         ws.append(headers)
         
-        # Style Header
         fill = PatternFill("solid", fgColor="3498DB")
         for c in range(1, len(headers) + 1):
             cell = ws.cell(row=1, column=c)
@@ -395,10 +439,7 @@ class OCRApp:
             cell.fill = fill
             
         for i, r in enumerate(self.results, 1):
-            # Ghi dòng
             ws.append([i, r["old_name"], r["warning"], r["new_name"], r["raw_text"], r["time"]])
-            
-            # Tô màu cột C (Cảnh báo)
             status_cell = ws.cell(row=i+1, column=3)
             if "Lỗi" in r["warning"] or "Không tìm thấy" in r["warning"]:
                 status_cell.font = Font(color="E74C3C", bold=True)
