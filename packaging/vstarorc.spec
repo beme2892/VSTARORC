@@ -2,24 +2,13 @@
 import os
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
-BUILD_EDITION = os.environ.get("BUILD_EDITION", "lite").lower()
 datas = []
-if os.path.isdir("tesseract_portable"):
-    datas.append(("tesseract_portable", "tesseract_portable"))
-if os.path.isdir("tessdata"):
-    datas.append(("tessdata", "tessdata"))
-hiddenimports = ["pytesseract", "PIL", "PIL.Image", "PIL.ImageOps"]
-if BUILD_EDITION == "full":
-    try:
-        datas += collect_data_files("easyocr")
-        hiddenimports += collect_submodules("easyocr")
-    except ImportError:
-        pass
-    try:
-        datas += collect_data_files("paddleocr")
-        hiddenimports += collect_submodules("paddleocr")
-    except ImportError:
-        pass
+hiddenimports = ["google.generativeai", "openai", "PIL", "openpyxl", "tkinter"]
+
+try:
+    datas += collect_data_files("google")
+except ImportError:
+    pass
 
 a = Analysis(
     ["../src/main.py"], 
@@ -33,23 +22,12 @@ a = Analysis(
 pyz = PYZ(a.pure)
 
 exe = EXE(
-    pyz, 
-    a.scripts, 
-    [], 
-    exclude_binaries=True,
-    name="VSTARORC", 
-    debug=False, 
-    strip=False, 
-    upx=True,
-    console=False,
+    pyz, a.scripts, [],
+    exclude_binaries=True,  # Xuất dạng thư mục để chạy nhanh
+    name="VSTARORC", debug=False, strip=False, upx=True, console=False,
 )
 
 coll = COLLECT(
-    exe, 
-    a.binaries, 
-    a.zipfiles, 
-    a.datas,
-    strip=False, 
-    upx=True, 
-    name="VSTARORC",
+    exe, a.binaries, a.zipfiles, a.datas,
+    strip=False, upx=True, name="VSTARORC",
 )
