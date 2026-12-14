@@ -1,5 +1,5 @@
 """
-VSTARORC — OCR Trích xuất mã (Đã tối ưu trích xuất số)
+VSTARORC — OCR Trích xuất Mã AI (Gemini & ChatGPT)
 """
 import os
 import re
@@ -13,109 +13,103 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-import pytesseract
 from PIL import Image
 import openpyxl
 from openpyxl.styles import Font, PatternFill, Alignment
 
+# Khai báo thư viện AI
 try:
-    from paddleocr import PaddleOCR
-    PADDLE_AVAILABLE = True
+    import google.generativeai as genai
+    GEMINI_AVAILABLE = True
 except ImportError:
-    PADDLE_AVAILABLE = False
+    GEMINI_AVAILABLE = False
+
+try:
+    from openai import OpenAI
+    OPENAI_AVAILABLE = True
+except ImportError:
+    OPENAI_AVAILABLE = False
 
 # ============ ĐƯỜNG DẪN & CẤU HÌNH ============
-def resource_path(relative):
-    if hasattr(sys, "_MEIPASS"):
-        return os.path.join(sys._MEIPASS, relative)
-    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base, relative)
-
 CONFIG_FILE = os.path.join(os.path.dirname(sys.executable), "vstarorc_config.json")
 
-def get_saved_api_key():
+def get_saved_config():
     if os.path.exists(CONFIG_FILE):
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                return json.load(f).get("gemini_api_key", "")
-        except: return ""
-    return ""
+                return json.load(f)
+        except: pass
+    return {"gemini_key": "", "openai_key": ""}
 
-def save_api_key(key):
+def save_config(data):
     try:
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump({"gemini_api_key": key}, f)
+            json.dump(data, f)
         return True
     except: return False
 
-_tess_candidates = [
-    resource_path(os.path.join("tesseract_portable", "tesseract.exe")),
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-    r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-]
-for _p in _tess_candidates:
-    if os.path.exists(_p):
-        pytesseract.pytesseract.tesseract_cmd = _p
-        break
+SUPPORTED_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp")
 
-SUPPORTED_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp", ".gif")
-
-# ============ ENGINE OCR ============
+# ============ ENGINE OCR AI ============
 class OCREngines:
-    _paddle_reader = None
-    _gemini_configured = False
-
     @classmethod
-    def paddle_ai(cls, img_path):
-        if not PADDLE_AVAILABLE: raise RuntimeError("Chưa cài PaddleOCR.")
-        if cls._paddle_reader is None:
-            cls._paddle_reader = PaddleOCR(lang='en', use_angle_cls=True, show_log=False)
-        result = cls._paddle_reader.ocr(img_path, cls=True)
-        lines = [line[1][0] for line in result[0]] if result and result[0] else []
-        return " ".join(lines).strip()
-
-    @classmethod
-    def tesseract(cls, img_path):
-        return pytesseract.image_to_string(Image.open(img_path), lang="eng").strip()
-
-    @classmethod
-    def gemini(cls, img_path):
-        key = get_saved_api_key()
-        if not key: raise RuntimeError("Chưa có API Key.")
-        try:
-            import google.generativeai as genai
-        except ImportError: raise RuntimeError("Lỗi thư viện AI.")
-        if not cls._gemini_configured:
-            genai.configure(api_key=key)
-            cls._gemini_configured = True
+    def gemini(cls, img_path, api_key):
+        if not GEMINI_AVAILABLE: raise RuntimeError("Chưa cài google-generativeai.")
+        genai.configure(api_key=api_key)
         model = genai.GenerativeModel("gemini-1.5-flash")
         prompt = "Đọc chính xác các ký tự chữ và số trong ảnh. Chỉ trả về kết quả, không giải thích."
         res = model.generate_content([prompt, Image.open(img_path)])
         return (res.text or "").strip()
 
-# ============ LOGIC TRÍCH XUẤT ĐÃ TỐI ƯU ============
-def extract_code(text, prefix):
-    """Trích xuất chính xác các con số nằm ngay sau tiền tố."""
+    @classmethod
+    def chatgpt(cls, img_path, api_key):
+        if not OPENAI_AVAILABLE: raise RuntimeError("Chưa cài openai.")
+        import base64
+        client = OpenAI(api_key=api_key)
+        with open(img_path, "rb") as image_file:
+            base64_image = base64.b64encode(image_file.read()).decode('utf-8')
+            
+        response = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Đọc chính xác các ký tự chữ và số trong ảnh. Chỉ trả về kết quả, không giải thích."},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}}
+                    ]
+                }
+            ],
+            max_tokens=100
+        )
+        return response.choices[0].message.content.strip()
+
+# ============ LOGIC TRÍCH XUẤT & CẢNH BÁO ============
+def extract_and_verify(text, prefix):
+    """Tìm tiền tố, lấy cả số và chữ phía sau. Báo lỗi nếu tiền tố sai."""
     if not text: return "", "Không đọc được chữ"
     if not prefix: return "", "Chưa cấu hình tiền tố"
     
-    # Chuyển tiền tố người dùng nhập thành Regex (bỏ qua khoảng trắng, không phân biệt hoa thường)
-    # Ví dụ: "RL9" -> r"R\s*L\s*9"
-    search_pattern = r"\s*".join([re.escape(char) for char in prefix])
+    # Làm sạch khoảng trắng của text và tiền tố để dễ so sánh
+    clean_text = text.replace(" ", "").upper()
+    clean_prefix = prefix.replace(" ", "").upper()
     
-    # Tìm tiền tố trong text gốc (không phân biệt hoa thường)
-    # Bỏ qua các ký tự đặc biệt, chỉ tìm tiền tố và phần số ngay sau nó
-    # Regex: Tìm tiền tố + (khoảng trắng hoặc dấu gạch ngang) + (các con số)
-    pattern = search_pattern + r"[\s\-]*(\d+)"
-    
-    match = re.search(pattern, text, re.IGNORECASE)
-    
-    if match:
-        # Lấy nhóm số đầu tiên (nhóm 1)
-        digits = match.group(1)
-        return digits, "Thành công"
+    # Tìm tiền tố trong chuỗi (không phân biệt hoa thường)
+    if clean_prefix in clean_text:
+        # Lấy toàn bộ phần đằng sau tiền tố
+        parts = clean_text.split(clean_prefix, 1)
+        after_prefix = parts[1]
+        
+        # Dùng Regex để lấy cụm chữ và số liền nhau ngay sau tiền tố
+        # (VD: sau RL9Y3DHL là 7T2DTI0039, sau HFT48V600WA10 là -261011542)
+        match = re.search(r"^[\-\s]*([A-Z0-9]+)", after_prefix)
+        if match:
+            return match.group(1), "Thành công"
+        else:
+            return "", "Có tiền tố nhưng không có ký tự nào phía sau"
     else:
-        return "", f"Không tìm thấy mã {prefix} kèm số"
+        # Cảnh báo: Không tìm thấy tiền tố
+        return "", f"LỖI SAI ĐỊNH DẠNG: Không tìm thấy {prefix} (Đọc được: {text[:15]}...)"
 
 def unique_path(folder, name, ext):
     path = os.path.join(folder, f"{name}{ext}")
@@ -127,24 +121,18 @@ def unique_path(folder, name, ext):
 
 def scan_folder(folder, recursive=True):
     found = []
-    if recursive:
-        for root, _, files in os.walk(folder):
-            for f in files:
-                if f.lower().endswith(SUPPORTED_EXT):
-                    found.append(os.path.join(root, f))
-    else:
-        for f in os.listdir(folder):
-            full = os.path.join(folder, f)
-            if os.path.isfile(full) and f.lower().endswith(SUPPORTED_EXT):
-                found.append(full)
+    for root, _, files in os.walk(folder):
+        for f in files:
+            if f.lower().endswith(SUPPORTED_EXT):
+                found.append(os.path.join(root, f))
     return sorted(found)
 
 # ============ ỨNG DỤNG CHÍNH ============
 class OCRApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("VSTARORC — OCR Trích xuất Mã")
-        self.root.geometry("900x740")
+        self.root.title("VSTARORC — OCR AI (Gemini & ChatGPT)")
+        self.root.geometry("900x720")
         self.root.configure(bg="#f5f5f5")
         
         self.image_paths = []
@@ -153,15 +141,13 @@ class OCRApp:
         self._build_ui()
 
     def _build_ui(self):
+        # Header
         header = tk.Frame(self.root, bg="#f5f5f5")
         header.pack(fill="x", pady=5, padx=10)
-        tk.Label(header, text="📷 VSTARORC", font=("Segoe UI", 14, "bold"), bg="#f5f5f5", fg="#2c3e50").pack(side="left")
-        
-        has_key = bool(get_saved_api_key())
-        btn_text = "✅ Đã kết nối AI (Đổi Key)" if has_key else "⚙️ Cài API Key & Hướng dẫn"
-        btn_color = "#27ae60" if has_key else "#8e44ad"
-        tk.Button(header, text=btn_text, command=self.setup_api_key, bg=btn_color, fg="white", font=("Segoe UI", 9, "bold"), relief="flat").pack(side="right")
+        tk.Label(header, text="📷 VSTARORC (Trích xuất mã bằng AI)", font=("Segoe UI", 14, "bold"), bg="#f5f5f5", fg="#2c3e50").pack(side="left")
+        tk.Button(header, text="⚙️ Cài đặt API Key", command=self.setup_api_keys, bg="#8e44ad", fg="white", font=("Segoe UI", 9, "bold"), relief="flat").pack(side="right")
 
+        # Thêm file
         f_add = tk.Frame(self.root, bg="#f5f5f5")
         f_add.pack(pady=3)
         for txt, cmd, color in [
@@ -173,26 +159,28 @@ class OCRApp:
                       font=("Segoe UI", 9, "bold"), width=18, height=1,
                       relief="flat").pack(side="left", padx=3)
 
-        f_code = tk.LabelFrame(self.root, text=" Cấu hình Tiền tố Mã (Chỉ đọc số đằng sau) ", bg="#f5f5f5", font=("Segoe UI", 9, "bold"), fg="#c0392b")
+        # Cấu hình tiền tố
+        f_code = tk.LabelFrame(self.root, text=" Cấu hình Tiền tố Mã (Bắt cả chữ và số) ", bg="#f5f5f5", font=("Segoe UI", 9, "bold"), fg="#c0392b")
         f_code.pack(fill="x", padx=10, pady=5)
         r_c1 = tk.Frame(f_code, bg="#f5f5f5"); r_c1.pack(fill="x", padx=5, pady=3)
         tk.Label(r_c1, text="Mã VIN:", bg="#f5f5f5", font=("Segoe UI", 9), width=12, anchor="w").pack(side="left")
-        self.vin_prefix_var = tk.StringVar(value="RL9")
-        tk.Entry(r_c1, textvariable=self.vin_prefix_var, width=20, font=("Consolas", 10)).pack(side="left", padx=3)
+        self.vin_prefix_var = tk.StringVar(value="RL9Y3DHL")
+        tk.Entry(r_c1, textvariable=self.vin_prefix_var, width=25, font=("Consolas", 10)).pack(side="left", padx=3)
         
         r_c2 = tk.Frame(f_code, bg="#f5f5f5"); r_c2.pack(fill="x", padx=5, pady=3)
         tk.Label(r_c2, text="Mã Động cơ:", bg="#f5f5f5", font=("Segoe UI", 9), width=12, anchor="w").pack(side="left")
-        self.engine_prefix_var = tk.StringVar(value="HFT60V800WC2")
-        tk.Entry(r_c2, textvariable=self.engine_prefix_var, width=20, font=("Consolas", 10)).pack(side="left", padx=3)
+        self.engine_prefix_var = tk.StringVar(value="HFT48V600WA10")
+        tk.Entry(r_c2, textvariable=self.engine_prefix_var, width=25, font=("Consolas", 10)).pack(side="left", padx=3)
 
+        # Cấu hình chung
         f_cfg = tk.LabelFrame(self.root, text=" Cấu hình Chung ", bg="#f5f5f5", font=("Segoe UI", 9, "bold"))
         f_cfg.pack(fill="x", padx=10, pady=5)
         r1 = tk.Frame(f_cfg, bg="#f5f5f5"); r1.pack(fill="x", padx=5, pady=3)
-        tk.Label(r1, text="Engine:", bg="#f5f5f5", font=("Segoe UI", 9), width=8, anchor="w").pack(side="left")
+        tk.Label(r1, text="Engine AI:", bg="#f5f5f5", font=("Segoe UI", 9), width=8, anchor="w").pack(side="left")
         
-        self.engine_var = tk.StringVar(value="gemini" if has_key else "paddle_ai")
+        self.engine_var = tk.StringVar(value="gemini")
         ttk.Combobox(r1, textvariable=self.engine_var, width=15, state="readonly",
-                     values=["gemini", "paddle_ai", "tesseract"]).pack(side="left", padx=3)
+                     values=["gemini", "chatgpt"]).pack(side="left", padx=3)
 
         self.export_only_var = tk.BooleanVar(value=False)
         tk.Checkbutton(r1, text="⚠️ Chỉ xuất Excel", variable=self.export_only_var, 
@@ -204,6 +192,7 @@ class OCRApp:
         tk.Entry(r2, textvariable=self.outdir_var, width=45).pack(side="left", padx=3)
         tk.Button(r2, text="Chọn...", command=self.select_outdir, bg="#16a085", fg="white", relief="flat").pack(side="left")
 
+        # Danh sách
         f_list = tk.LabelFrame(self.root, text=" Kết quả ", bg="#f5f5f5", font=("Segoe UI", 9, "bold"))
         f_list.pack(fill="both", expand=True, padx=10, pady=3)
         cols = ("STT", "File gốc", "Nội dung OCR", "Tên mới / Cảnh báo")
@@ -221,6 +210,7 @@ class OCRApp:
         self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
         self.tree.pack(fill="both", expand=True)
 
+        # Thanh chạy
         f_act = tk.Frame(self.root, bg="#f5f5f5")
         f_act.pack(fill="x", padx=10, pady=5)
         self.progress = ttk.Progressbar(f_act, mode="determinate")
@@ -236,69 +226,69 @@ class OCRApp:
         self.btn_export = tk.Button(btn_row, text="📊 Xuất Excel", command=self.export_excel, bg="#f39c12", fg="white", font=("Segoe UI", 10, "bold"), width=18, height=1, relief="flat", state="disabled")
         self.btn_export.pack(side="left", padx=3)
 
-    def setup_api_key(self):
+    # ============ HƯỚNG DẪN CÀI ĐẶT API KEY CHI TIẾT ============
+    def setup_api_keys(self):
         win = tk.Toplevel(self.root)
-        win.title("Hướng dẫn lấy API Key AI Miễn Phí")
-        win.geometry("600x600")
+        win.title("Hướng dẫn lấy và cài đặt API Key")
+        win.geometry("650x550")
         win.configure(bg="white")
         
-        tk.Label(win, text="CÁC BƯỚC LẤY API KEY MIỄN PHÍ", font=("Segoe UI", 14, "bold"), bg="white", fg="#c0392b").pack(pady=10)
+        config = get_saved_config()
+
+        tk.Label(win, text="CẤU HÌNH API KEY", font=("Segoe UI", 14, "bold"), bg="white", fg="#2c3e50").pack(pady=10)
         
-        steps = (
-            "1. Bấm nút 'Mở trang Google AI Studio' bên dưới.\n"
-            "2. Đăng nhập bằng tài khoản Gmail của bạn.\n"
-            "3. Bấm nút 'Create API key' màu xanh.\n"
-            "4. Copy đoạn mã dài (dạng AIzaSy...).\n"
-            "5. Quay lại đây, dán vào ô bên dưới và bấm Lưu."
+        # Gemini
+        f_gemini = tk.LabelFrame(win, text=" 1. Google Gemini (Khuyên dùng - Miễn phí) ", bg="white", font=("Segoe UI", 10, "bold"), fg="#27ae60")
+        f_gemini.pack(fill="x", padx=20, pady=10)
+        
+        steps_gemini = (
+            "Bước 1: Bấm vào nút 'Mở trang Google AI Studio' bên dưới.\n"
+            "Bước 2: Đăng nhập bằng tài khoản Gmail của bạn.\n"
+            "Bước 3: Nhìn sang bên trái, bấm nút 'Create API key' màu xanh.\n"
+            "Bước 4: Copy đoạn mã dài hiện ra (có chữ AIza...).\n"
+            "Bước 5: Dán mã đó vào ô trống bên dưới và bấm Lưu."
         )
-        tk.Label(win, text=steps, justify="left", bg="white", font=("Segoe UI", 11)).pack(pady=10, padx=20)
-
-        tk.Button(win, text="🌐 Mở trang Google AI Studio", 
-                  command=lambda: webbrowser.open("https://aistudio.google.com/app/apikey"),
-                  bg="#DB4437", fg="white", font=("Segoe UI", 11, "bold"), relief="flat", width=25, height=2).pack(pady=10)
-
-        tk.Label(win, text="Ảnh minh họa:", bg="white", font=("Segoe UI", 10, "italic")).pack()
-        try:
-            import urllib.request
-            gif_url = "https://media.giphy.com/media/v1.Y2lkPTc5MGI3NjExcW40dWp1N3Z0ZTV1Z3R5cTZ6ZmF5Znd6NHYyMm4xNnd2MXp5dWZ2dyZlcD12MV9pbnRlcm5hbF9naWZfYnlfaWQmY3Q9Zw/3o7TKSjRrfIPjeiVyM/giphy.gif"
-            urllib.request.urlretrieve(gif_url, "temp_guide.gif")
-            frames = []
-            i = 0
-            while True:
-                try:
-                    frames.append(tk.PhotoImage(file="temp_guide.gif", format=f"gif -index {i}"))
-                    i += 1
-                except tk.TclError: break
-            if frames:
-                lbl = tk.Label(win, bg="white")
-                lbl.pack(pady=5)
-                def animate(idx=0):
-                    lbl.config(image=frames[idx])
-                    win.after(100, animate, (idx + 1) % len(frames))
-                animate()
-        except Exception:
-            pass
-
-        f_input = tk.Frame(win, bg="white")
-        f_input.pack(pady=10)
-        tk.Label(f_input, text="Dán API Key của bạn:", bg="white", font=("Segoe UI", 10, "bold")).pack(side="left")
-        self.key_entry = tk.Entry(f_input, width=35, font=("Consolas", 10))
-        self.key_entry.pack(side="left", padx=5)
+        tk.Label(f_gemini, text=steps_gemini, justify="left", bg="white", font=("Segoe UI", 10)).pack(anchor="w", padx=10, pady=5)
         
-        current = get_saved_api_key()
-        if current: self.key_entry.insert(0, current)
+        tk.Button(f_gemini, text="🌐 Mở trang Google AI Studio", command=lambda: webbrowser.open("https://aistudio.google.com/app/apikey"),
+                  bg="#DB4437", fg="white", font=("Segoe UI", 9, "bold"), relief="flat").pack(anchor="w", padx=10, pady=5)
+                  
+        gemini_entry = tk.Entry(f_gemini, width=60, font=("Consolas", 10))
+        gemini_entry.pack(padx=10, pady=5)
+        if config.get("gemini_key"): gemini_entry.insert(0, config["gemini_key"])
 
-        def do_save():
-            key = self.key_entry.get().strip()
-            if save_api_key(key):
-                messagebox.showinfo("Thành công", "Đã lưu API Key! Phần mềm sẽ tự động dùng AI.", parent=win)
-                self.engine_var.set("gemini")
-                win.destroy()
-            else:
-                messagebox.showerror("Lỗi", "Không thể lưu file cấu hình.", parent=win)
+        # ChatGPT
+        f_gpt = tk.LabelFrame(win, text=" 2. OpenAI ChatGPT (Tốn phí - Trả theo lượt) ", bg="white", font=("Segoe UI", 10, "bold"), fg="#e67e22")
+        f_gpt.pack(fill="x", padx=20, pady=10)
+        
+        steps_gpt = (
+            "Bước 1: Bấm nút 'Mở trang OpenAI Platform' bên dưới.\n"
+            "Bước 2: Đăng nhập và chọn 'API keys' ở menu bên trái.\n"
+            "Bước 3: Bấm 'Create new secret key'.\n"
+            "Bước 4: Copy đoạn mã (có chữ sk-...).\n"
+            "Bước 5: Dán vào ô trống bên dưới và bấm Lưu."
+        )
+        tk.Label(f_gpt, text=steps_gpt, justify="left", bg="white", font=("Segoe UI", 10)).pack(anchor="w", padx=10, pady=5)
+        
+        tk.Button(f_gpt, text="🌐 Mở trang OpenAI Platform", command=lambda: webbrowser.open("https://platform.openai.com/api-keys"),
+                  bg="#10a37f", fg="white", font=("Segoe UI", 9, "bold"), relief="flat").pack(anchor="w", padx=10, pady=5)
+                  
+        gpt_entry = tk.Entry(f_gpt, width=60, font=("Consolas", 10))
+        gpt_entry.pack(padx=10, pady=5)
+        if config.get("openai_key"): gpt_entry.insert(0, config["openai_key"])
 
-        tk.Button(win, text="💾 Lưu API Key", command=do_save, bg="#27ae60", fg="white", font=("Segoe UI", 11, "bold"), width=15, relief="flat").pack(pady=5)
+        def save_keys():
+            new_config = {
+                "gemini_key": gemini_entry.get().strip(),
+                "openai_key": gpt_entry.get().strip()
+            }
+            save_config(new_config)
+            messagebox.showinfo("Thành công", "Đã lưu cấu hình API Key!", parent=win)
+            win.destroy()
 
+        tk.Button(win, text="💾 LƯU TẤT CẢ API KEY", command=save_keys, bg="#27ae60", fg="white", font=("Segoe UI", 12, "bold"), width=25, height=2, relief="flat").pack(pady=15)
+
+    # ============ XỬ LÝ CHÍNH ============
     def select_files(self):
         files = filedialog.askopenfilenames(title="Chọn ảnh", filetypes=[("Image files", " ".join(f"*{e}" for e in SUPPORTED_EXT))])
         for f in files:
@@ -334,6 +324,15 @@ class OCRApp:
             messagebox.showwarning("Lỗi", "Vui lòng nhập ít nhất 1 tiền tố mã.")
             return
 
+        engine = self.engine_var.get()
+        config = get_saved_config()
+        if engine == "gemini" and not config.get("gemini_key"):
+            messagebox.showwarning("Lỗi", "Chưa có Gemini API Key. Vui lòng vào Cài đặt.")
+            return
+        if engine == "chatgpt" and not config.get("openai_key"):
+            messagebox.showwarning("Lỗi", "Chưa có ChatGPT API Key. Vui lòng vào Cài đặt.")
+            return
+
         outdir = self.outdir_var.get().strip()
         is_export_only = self.export_only_var.get()
         
@@ -350,13 +349,13 @@ class OCRApp:
         self.progress["value"] = 0
         self.results.clear()
         
-        threading.Thread(target=self._process_worker, args=(outdir, vin_p, eng_p, is_export_only), daemon=True).start()
+        args = (outdir, vin_p, eng_p, is_export_only, engine, config)
+        threading.Thread(target=self._process_worker, args=args, daemon=True).start()
 
     def stop_processing(self):
         self._stop_flag = True
 
-    def _process_worker(self, outdir, vin_p, eng_p, is_export_only):
-        engine = self.engine_var.get()
+    def _process_worker(self, outdir, vin_p, eng_p, is_export_only, engine, config):
         total = len(self.image_paths)
         
         for idx, path in enumerate(self.image_paths):
@@ -365,14 +364,15 @@ class OCRApp:
             self.root.after(0, lambda i=idx, f=fname: self.status.config(text=f"Đang xử lý ({i+1}/{total}): {f}"))
             
             try:
-                if engine == "gemini": raw_text = OCREngines.gemini(path)
-                elif engine == "paddle_ai": raw_text = OCREngines.paddle_ai(path)
-                else: raw_text = OCREngines.tesseract(path)
+                if engine == "gemini": 
+                    raw_text = OCREngines.gemini(path, config["gemini_key"])
+                elif engine == "chatgpt": 
+                    raw_text = OCREngines.chatgpt(path, config["openai_key"])
             except Exception as e:
-                raw_text = f"LỖI OCR: {e}"
+                raw_text = f"LỖI AI: {e}"
                 
-            vin_digits, vin_msg = extract_code(raw_text, vin_p) if vin_p else ("", "Không cấu hình")
-            eng_digits, eng_msg = extract_code(raw_text, eng_p) if eng_p else ("", "Không cấu hình")
+            vin_digits, vin_msg = extract_and_verify(raw_text, vin_p) if vin_p else ("", "Không cấu hình")
+            eng_digits, eng_msg = extract_and_verify(raw_text, eng_p) if eng_p else ("", "Không cấu hình")
 
             final_name = "unknown"
             warning_msg = "OK"
@@ -441,6 +441,7 @@ class OCRApp:
         for i, r in enumerate(self.results, 1):
             ws.append([i, r["old_name"], r["warning"], r["new_name"], r["raw_text"], r["time"]])
             status_cell = ws.cell(row=i+1, column=3)
+            # Tô màu đỏ cho cảnh báo sai định dạng
             if "Lỗi" in r["warning"] or "Không tìm thấy" in r["warning"]:
                 status_cell.font = Font(color="E74C3C", bold=True)
             else:
@@ -448,7 +449,7 @@ class OCRApp:
             
         ws.column_dimensions['A'].width = 6
         ws.column_dimensions['B'].width = 25
-        ws.column_dimensions['C'].width = 35
+        ws.column_dimensions['C'].width = 40
         ws.column_dimensions['D'].width = 25
         ws.column_dimensions['E'].width = 50
         ws.freeze_panes = "A2"
