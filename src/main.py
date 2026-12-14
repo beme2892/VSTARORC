@@ -1,5 +1,5 @@
 """
-VSTARORC — OCR Trích xuất Mã AI (Gemini & ChatGPT)
+VSTARORC — OCR Trích xuất mã AI (Gemini & ChatGPT)
 """
 import os
 import re
@@ -85,31 +85,44 @@ class OCREngines:
         return response.choices[0].message.content.strip()
 
 # ============ LOGIC TRÍCH XUẤT & CẢNH BÁO ============
-def extract_and_verify(text, prefix):
-    """Tìm tiền tố, lấy cả số và chữ phía sau. Báo lỗi nếu tiền tố sai."""
-    if not text: return "", "Không đọc được chữ"
-    if not prefix: return "", "Chưa cấu hình tiền tố"
+def extract_and_verify(text, prefix, is_vin=True):
+    """Tìm tiền tố, ghép lại, kiểm tra độ dài và trả về (full_code, suffix, warning)"""
+    if not text: return "", "", "Không đọc được chữ"
+    if not prefix: return "", "", "Chưa cấu hình tiền tố"
     
-    # Làm sạch khoảng trắng của text và tiền tố để dễ so sánh
-    clean_text = text.replace(" ", "").upper()
-    clean_prefix = prefix.replace(" ", "").upper()
+    # Làm sạch text: Xóa mọi khoảng trắng, dấu gạch ngang, chuyển thành in hoa
+    clean_text = re.sub(r'[\s\-]', '', text).upper()
+    clean_prefix = re.sub(r'[\s\-]', '', prefix).upper()
     
-    # Tìm tiền tố trong chuỗi (không phân biệt hoa thường)
+    # Kiểm tra xem tiền tố có nằm trong chuỗi đọc được không
     if clean_prefix in clean_text:
-        # Lấy toàn bộ phần đằng sau tiền tố
         parts = clean_text.split(clean_prefix, 1)
         after_prefix = parts[1]
         
-        # Dùng Regex để lấy cụm chữ và số liền nhau ngay sau tiền tố
-        # (VD: sau RL9Y3DHL là 7T2DTI0039, sau HFT48V600WA10 là -261011542)
-        match = re.search(r"^[\-\s]*([A-Z0-9]+)", after_prefix)
+        # Chỉ lấy các ký tự chữ và số ngay sau tiền tố
+        match = re.match(r'^([A-Z0-9]+)', after_prefix)
         if match:
-            return match.group(1), "Thành công"
+            suffix = match.group(1)
+            full_code = clean_prefix + suffix
+            warning = "Thành công"
+            
+            # --- KIỂM TRA ĐỘ DÀI ---
+            if is_vin:
+                # Chuẩn VIN là 17 ký tự
+                if len(full_code) != 17:
+                    warning = f"CẢNH BÁO: VIN có {len(full_code)} ký tự (Chuẩn là 17)"
+            else:
+                # Động cơ: Cảnh báo nếu đuôi quá ngắn (dưới 4 ký tự) hoặc quá dài (trên 15 ký tự)
+                if len(suffix) < 4:
+                    warning = f"CẢNH BÁO: Đuôi động cơ quá ngắn ({len(suffix)} ký tự)"
+                elif len(suffix) > 15:
+                    warning = f"CẢNH BÁO: Đuôi động cơ quá dài ({len(suffix)} ký tự)"
+                    
+            return full_code, suffix, warning
         else:
-            return "", "Có tiền tố nhưng không có ký tự nào phía sau"
+            return "", "", "Có tiền tố nhưng không có ký tự nào phía sau"
     else:
-        # Cảnh báo: Không tìm thấy tiền tố
-        return "", f"LỖI SAI ĐỊNH DẠNG: Không tìm thấy {prefix} (Đọc được: {text[:15]}...)"
+        return "", "", f"LỖI SAI ĐỊNH DẠNG: Không tìm thấy {prefix} (Đọc được: {clean_text[:15]}...)"
 
 def unique_path(folder, name, ext):
     path = os.path.join(folder, f"{name}{ext}")
@@ -119,7 +132,7 @@ def unique_path(folder, name, ext):
         i += 1
     return path
 
-def scan_folder(folder, recursive=True):
+def scan_folder(folder):
     found = []
     for root, _, files in os.walk(folder):
         for f in files:
@@ -160,15 +173,15 @@ class OCRApp:
                       relief="flat").pack(side="left", padx=3)
 
         # Cấu hình tiền tố
-        f_code = tk.LabelFrame(self.root, text=" Cấu hình Tiền tố Mã (Bắt cả chữ và số) ", bg="#f5f5f5", font=("Segoe UI", 9, "bold"), fg="#c0392b")
+        f_code = tk.LabelFrame(self.root, text=" Cấu hình Tiền tố Mã ", bg="#f5f5f5", font=("Segoe UI", 9, "bold"), fg="#c0392b")
         f_code.pack(fill="x", padx=10, pady=5)
         r_c1 = tk.Frame(f_code, bg="#f5f5f5"); r_c1.pack(fill="x", padx=5, pady=3)
-        tk.Label(r_c1, text="Mã VIN:", bg="#f5f5f5", font=("Segoe UI", 9), width=12, anchor="w").pack(side="left")
+        tk.Label(r_c1, text="Mã VIN (K_):", bg="#f5f5f5", font=("Segoe UI", 9), width=12, anchor="w").pack(side="left")
         self.vin_prefix_var = tk.StringVar(value="RL9Y3DHL")
         tk.Entry(r_c1, textvariable=self.vin_prefix_var, width=25, font=("Consolas", 10)).pack(side="left", padx=3)
         
         r_c2 = tk.Frame(f_code, bg="#f5f5f5"); r_c2.pack(fill="x", padx=5, pady=3)
-        tk.Label(r_c2, text="Mã Động cơ:", bg="#f5f5f5", font=("Segoe UI", 9), width=12, anchor="w").pack(side="left")
+        tk.Label(r_c2, text="Mã Động cơ (M_):", bg="#f5f5f5", font=("Segoe UI", 9), width=12, anchor="w").pack(side="left")
         self.engine_prefix_var = tk.StringVar(value="HFT48V600WA10")
         tk.Entry(r_c2, textvariable=self.engine_prefix_var, width=25, font=("Consolas", 10)).pack(side="left", padx=3)
 
@@ -195,9 +208,9 @@ class OCRApp:
         # Danh sách
         f_list = tk.LabelFrame(self.root, text=" Kết quả ", bg="#f5f5f5", font=("Segoe UI", 9, "bold"))
         f_list.pack(fill="both", expand=True, padx=10, pady=3)
-        cols = ("STT", "File gốc", "Nội dung OCR", "Tên mới / Cảnh báo")
+        cols = ("STT", "File gốc", "Nội dung OCR", "Mã đã ghép / Cảnh báo")
         self.tree = ttk.Treeview(f_list, columns=cols, show="headings", height=7)
-        for c, w in zip(cols, (40, 200, 300, 250)):
+        for c, w in zip(cols, (40, 200, 250, 300)):
             self.tree.heading(c, text=c)
             self.tree.column(c, width=w, anchor="w")
             
@@ -226,7 +239,7 @@ class OCRApp:
         self.btn_export = tk.Button(btn_row, text="📊 Xuất Excel", command=self.export_excel, bg="#f39c12", fg="white", font=("Segoe UI", 10, "bold"), width=18, height=1, relief="flat", state="disabled")
         self.btn_export.pack(side="left", padx=3)
 
-    # ============ HƯỚNG DẪN CÀI ĐẶT API KEY CHI TIẾT ============
+    # ============ CÀI ĐẶT API KEY ============
     def setup_api_keys(self):
         win = tk.Toplevel(self.root)
         win.title("Hướng dẫn lấy và cài đặt API Key")
@@ -298,7 +311,7 @@ class OCRApp:
     def select_folder_recursive(self):
         folder = filedialog.askdirectory(title="Chọn thư mục")
         if folder:
-            for f in scan_folder(folder, True):
+            for f in scan_folder(folder):
                 if f not in self.image_paths: self.image_paths.append(f)
             self.refresh_tree()
 
@@ -327,10 +340,10 @@ class OCRApp:
         engine = self.engine_var.get()
         config = get_saved_config()
         if engine == "gemini" and not config.get("gemini_key"):
-            messagebox.showwarning("Lỗi", "Chưa có Gemini API Key. Vui lòng vào Cài đặt.")
+            messagebox.showwarning("Lỗi", "Chưa có Gemini API Key.")
             return
         if engine == "chatgpt" and not config.get("openai_key"):
-            messagebox.showwarning("Lỗi", "Chưa có ChatGPT API Key. Vui lòng vào Cài đặt.")
+            messagebox.showwarning("Lỗi", "Chưa có ChatGPT API Key.")
             return
 
         outdir = self.outdir_var.get().strip()
@@ -371,18 +384,23 @@ class OCRApp:
             except Exception as e:
                 raw_text = f"LỖI AI: {e}"
                 
-            vin_digits, vin_msg = extract_and_verify(raw_text, vin_p) if vin_p else ("", "Không cấu hình")
-            eng_digits, eng_msg = extract_and_verify(raw_text, eng_p) if eng_p else ("", "Không cấu hình")
+            # Trích xuất VIN
+            vin_full, vin_suffix, vin_msg = extract_and_verify(raw_text, vin_p, is_vin=True) if vin_p else ("", "", "Không cấu hình")
+            # Trích xuất Động cơ
+            eng_full, eng_suffix, eng_msg = extract_and_verify(raw_text, eng_p, is_vin=False) if eng_p else ("", "", "Không cấu hình")
 
             final_name = "unknown"
+            final_code = ""
             warning_msg = "OK"
             
-            if vin_digits:
-                final_name = f"VIN_{vin_digits}"
-                warning_msg = "Thành công (VIN)"
-            elif eng_digits:
-                final_name = f"ENG_{eng_digits}"
-                warning_msg = "Thành công (Động cơ)"
+            if vin_full:
+                final_code = vin_full
+                final_name = f"K_{vin_suffix}" # Đổi tên ảnh VIN
+                warning_msg = vin_msg
+            elif eng_full:
+                final_code = eng_full
+                final_name = f"M_{eng_suffix}" # Đổi tên ảnh Động cơ
+                warning_msg = eng_msg
             else:
                 if "LỖI" in raw_text:
                     warning_msg = raw_text
@@ -403,8 +421,9 @@ class OCRApp:
                 
             self.results.append({
                 "old_name": fname, "new_path": new_path,
-                "new_name": final_name, "raw_text": raw_text,
-                "warning": warning_msg, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "new_name": final_name, "full_code": final_code,
+                "raw_text": raw_text, "warning": warning_msg, 
+                "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             })
             self.root.after(0, lambda i=idx, r=self.results[-1]: self._update_row(i, r))
             self.root.after(0, lambda v=idx+1: self.progress.configure(value=v))
@@ -414,7 +433,7 @@ class OCRApp:
     def _update_row(self, idx, result):
         children = self.tree.get_children()
         if idx < len(children):
-            display_text = f"{result['new_name']} - {result['warning']}"
+            display_text = f"{result['full_code']} - {result['warning']}"
             self.tree.item(children[idx], values=(idx + 1, result["old_name"], (result["raw_text"][:80] or "").replace("\n", " "), display_text))
 
     def _done(self):
@@ -429,7 +448,8 @@ class OCRApp:
         if not save_path: return
         
         wb = openpyxl.Workbook(); ws = wb.active
-        headers = ["STT", "Tên file gốc", "CẢNH BÁO", "Tên file mới", "Nội dung OCR", "Thời gian"]
+        # Cột 4 (D) sẽ là chuỗi đã ghép, Cột 5 (E) là cảnh báo
+        headers = ["STT", "Tên file gốc", "Mã đã ghép", "CẢNH BÁO", "Nội dung OCR", "Thời gian"]
         ws.append(headers)
         
         fill = PatternFill("solid", fgColor="3498DB")
@@ -439,18 +459,19 @@ class OCRApp:
             cell.fill = fill
             
         for i, r in enumerate(self.results, 1):
-            ws.append([i, r["old_name"], r["warning"], r["new_name"], r["raw_text"], r["time"]])
-            status_cell = ws.cell(row=i+1, column=3)
-            # Tô màu đỏ cho cảnh báo sai định dạng
-            if "Lỗi" in r["warning"] or "Không tìm thấy" in r["warning"]:
+            ws.append([i, r["old_name"], r["full_code"], r["warning"], r["raw_text"], r["time"]])
+            
+            # Tô màu cột Cảnh báo (Cột D - cột 4)
+            status_cell = ws.cell(row=i+1, column=4)
+            if "Lỗi" in r["warning"] or "CẢNH BÁO" in r["warning"]:
                 status_cell.font = Font(color="E74C3C", bold=True)
             else:
                 status_cell.font = Font(color="27AE60", bold=True)
             
         ws.column_dimensions['A'].width = 6
         ws.column_dimensions['B'].width = 25
-        ws.column_dimensions['C'].width = 40
-        ws.column_dimensions['D'].width = 25
+        ws.column_dimensions['C'].width = 30
+        ws.column_dimensions['D'].width = 35
         ws.column_dimensions['E'].width = 50
         ws.freeze_panes = "A2"
         
